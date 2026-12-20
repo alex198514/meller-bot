@@ -1252,7 +1252,7 @@ const sgMatch = (f, x) => f === "all" || (f === "open" ? sgOpen(x) : f === "clos
  *  drawn as 3D neon ribbons over a glowing grid (canvas, see curve3D). */
 function curveCard(cv) {
   if (!cv || !cv.days || cv.days.length < 2) return "";
-  const keys = [["all", "#22e8ff"], ["breakout", "#ff3df2"], ["wave", "#7dff4f"]];
+  const keys = [["all", "#5dff3a"], ["breakout", "#ff4ff5"], ["wave", "#2ee9ff"]];
   const last = cv.days[cv.days.length - 1], lab = (k) => (k === "all" ? t("cv_all") : t("sg_" + k));
   const legend = keys.map(([k, c]) => `<button type="button" class="cvk${(S.cvKey || "all") === k ? " on" : ""}" data-cv="${k}" style="--c:${c}"><i></i>${esc(lab(k))} ${N(sgn(last[k], 1) + "R")}</button>`).join("");
   const per = cv.usd_per_1m == null ? "—" : (cv.usd_per_1m >= 0 ? "+" : "−") + "$" + Math.abs(cv.usd_per_1m).toFixed(0);
@@ -1270,7 +1270,7 @@ function curve3D(cv) {
   const el = $("cv3d");
   if (!el || !cv || !cv.days || cv.days.length < 2) return;
   const d = cv.days, n = d.length;
-  const COL = { all: "#22e8ff", breakout: "#ff3df2", wave: "#7dff4f" }, sk = COL[S.cvKey] ? S.cvKey : "all", c = COL[sk];
+  const COL = { all: "#5dff3a", breakout: "#ff4ff5", wave: "#2ee9ff" }, sk = COL[S.cvKey] ? S.cvKey : "all", c = COL[sk];
   const vals = d.map((x) => x[sk]).concat([0]);
   const lo = Math.min(...vals), hi = Math.max(...vals), sp = hi - lo || 1, mid = (hi + lo) / 2;
   const key = sk + ":" + d.length + ":" + d[n - 1].d + ":" + d[n - 1][sk];
