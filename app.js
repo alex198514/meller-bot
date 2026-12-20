@@ -4,6 +4,10 @@
 const I18N = {
   ru: {
     tab_signals: "Сигналы", back: "Назад",
+    tab_liq: "Ликвидации", lq_title: "Карта ликвидаций", lq_load: "Загружаю свечи…", lq_nodata: "Нет данных по этой монете.",
+    lq_above: "Больше всего ликвидаций шортов выше:", lq_below: "Больше всего ликвидаций лонгов ниже:", lq_mag_up: "шорты ↑", lq_mag_dn: "лонги ↓",
+    lq_note: "Оценка: объём каждой свечи за период как будто открыт с плечом x10-x100, уровни, которые цена уже прошла, убраны. Чем длиннее полоса, тем больше позиций закроется там принудительно. Цена часто тянется к таким скоплениям. Это расчёт, а не данные биржи, и не сигнал на вход.",
+    lqw_12h: "12ч", lqw_24h: "24ч", lqw_48h: "48ч", lqw_3d: "3д", lqw_1w: "1нед", lqw_2w: "2нед",
     cv_title: "Кривая результата, R", cv_all: "все", cv_dd: "макс. просадка", cv_1m: "на $1M оборота",
     test_mode: "Наблюдение, не рекомендация: ни один тип сигнала пока не прошёл 12-месячный бэктест, тренировочные пуши только по волнам и сетапу друга",
     obs_tag: "наблюдение, не рекомендация", sg_type_since: "{type} · с {d}",
@@ -101,6 +105,10 @@ const I18N = {
   },
   en: {
     tab_signals: "Signals", back: "Back",
+    tab_liq: "Liquidations", lq_title: "Liquidation map", lq_load: "Loading candles…", lq_nodata: "No data for this coin.",
+    lq_above: "Most short liquidations above:", lq_below: "Most long liquidations below:", lq_mag_up: "shorts ↑", lq_mag_dn: "longs ↓",
+    lq_note: "Estimate: each candle's volume in the window is treated as opened with x10-x100 leverage; levels price already crossed are removed. The longer the bar, the more positions get force-closed there. Price often gets pulled toward these clusters. A model, not exchange data, and not an entry signal.",
+    lqw_12h: "12h", lqw_24h: "24h", lqw_48h: "48h", lqw_3d: "3d", lqw_1w: "1w", lqw_2w: "2w",
     cv_title: "Equity curve, R", cv_all: "all", cv_dd: "max drawdown", cv_1m: "per $1M turnover",
     test_mode: "Observation, not a recommendation: no signal type has passed the 12-month backtest yet, training pushes only for waves and the friend setup",
     obs_tag: "observation, not a recommendation", sg_type_since: "{type} · since {d}",
@@ -2228,6 +2236,149 @@ async function drawWaves(sym, tf, key) {
   $("w-text").innerHTML = wText(c, rows[rows.length - 1].close).map((l) => `<span>${esc(l)}</span>`).join("");
 }
 
+/* ---------- Liquidation map (estimate): where leveraged positions opened in the window would be liquidated ---------- */
+const LQ_WIN = { "12h": ["5m", 144], "24h": ["15m", 96], "48h": ["15m", 192], "3d": ["30m", 144], "1w": ["1h", 168], "2w": ["2h", 168] };
+const LQ_LEV = [[10, 0.3], [25, 0.3], [50, 0.25], [100, 0.15]];     // assumed leverage mix (share of volume)
+const LQ = { raf: 0, k: {} };
+
+async function lqLoad(sym, win) {
+  const [tf, n] = LQ_WIN[win], key = sym + "|" + win, c = LQ.k[key];
+  if (c && Date.now() - c.at < 60 * 1000) return c.rows;
+  const hosts = [...new Set([S.host, "https://api.binance.com", "https://data-api.binance.vision"].filter(Boolean))];
+  for (const host of hosts) {
+    try {
+      const r = await fetch(`${host}/api/v3/klines?symbol=${sym}&interval=${tf}&limit=${n}`);
+      if (!r.ok) continue;
+      const rows = (await r.json()).map((k) => ({ t: k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[7] }));
+      LQ.k[key] = { at: Date.now(), rows };
+      return rows;
+    } catch (e) { /* next host */ }
+  }
+  return [];
+}
+
+/** Bins of estimated liquidation volume: each candle's volume opens longs and shorts at its typical price with the leverage
+ *  mix above; a level is dropped once a later candle trades through it (already liquidated). */
+function lqHeat(rows, lo, hi, nb) {
+  const up = new Float64Array(nb), dn = new Float64Array(nb), bw = (hi - lo) / nb;
+  const sufHi = [], sufLo = [];                                   // max high / min low after candle i
+  let mh = -Infinity, ml = Infinity;
+  for (let i = rows.length - 1; i >= 0; i--) { sufHi[i] = mh; sufLo[i] = ml; mh = Math.max(mh, rows[i].h); ml = Math.min(ml, rows[i].l); }
+  rows.forEach((r, i) => {
+    const p = (r.h + r.l + r.c) / 3;
+    for (const [L, w] of LQ_LEV) {
+      const ls = p * (1 - 1 / L + 0.004), ss = p * (1 + 1 / L - 0.004), v = (r.v * w) / 2;
+      if (ls < sufLo[i] || i === rows.length - 1) { const b = Math.floor((ls - lo) / bw); if (b >= 0 && b < nb && ls < rows[rows.length - 1].l) dn[b] += v; }
+      if (ss > sufHi[i] || i === rows.length - 1) { const b = Math.floor((ss - lo) / bw); if (b >= 0 && b < nb && ss > rows[rows.length - 1].h) up[b] += v; }
+    }
+  });
+  return { up, dn, bw };
+}
+
+function renderLiq() {
+  if (!S.lqCoin || !S.bySym[S.lqCoin]) S.lqCoin = S.bySym.BTCUSDT ? "BTCUSDT" : S.data.symbols[0].symbol;
+  if (!LQ_WIN[S.lqWin]) S.lqWin = "24h";
+  $("lq-title").textContent = t("lq_title");
+  $("lq-note").textContent = t("lq_note");
+  const opts = S.data.symbols.slice().sort((a, b) => (a.coin === "BTC" ? -1 : b.coin === "BTC" ? 1 : a.coin < b.coin ? -1 : 1));
+  const sel = $("lq-coin");
+  if (sel.dataset.n !== String(opts.length)) {
+    sel.innerHTML = opts.map((s) => `<option value="${esc(s.symbol)}">${esc(s.coin)}</option>`).join("");
+    sel.dataset.n = String(opts.length);
+  }
+  sel.value = S.lqCoin;
+  $("lq-win").innerHTML = Object.keys(LQ_WIN).map((w) => `<button type="button" data-lqw="${w}" class="${w === S.lqWin ? "on" : ""}">${esc(t("lqw_" + w))}</button>`).join("");
+  const key = S.lqCoin + "|" + S.lqWin + "|" + S.lang;
+  if (key !== S.lqKey) drawLiq(key);
+}
+
+async function drawLiq(key) {
+  S.lqKey = key;
+  cancelAnimationFrame(LQ.raf);
+  const sym = S.lqCoin, win = S.lqWin;
+  $("lq-info").innerHTML = `<span class="muted">${esc(t("lq_load"))}</span>`;
+  const rows = await lqLoad(sym, win);
+  if (S.lqKey !== key || S.tab !== "liq") return;
+  const el = $("lq-cv");
+  if (!rows.length) { $("lq-info").textContent = t("lq_nodata"); return; }
+  const last = rows[rows.length - 1].c;
+  const pmin = Math.min(...rows.map((r) => r.l)), pmax = Math.max(...rows.map((r) => r.h));
+  const lo = Math.min(pmin, last * 0.955) * 0.995, hi = Math.max(pmax, last * 1.045) * 1.005;
+  const NB = 90, heat = lqHeat(rows, lo, hi, NB), mx = Math.max(...heat.up, ...heat.dn) || 1;
+  const big = (arr) => { let b = -1; arr.forEach((v, i) => { if (v > (b < 0 ? 0 : arr[b])) b = i; }); return b < 0 ? null : lo + (b + 0.5) * heat.bw; };
+  const topUp = big(heat.up), topDn = big(heat.dn);
+  const pc = (p) => (p >= last ? "+" : "−") + Math.abs((p / last - 1) * 100).toFixed(1) + "%";
+  $("lq-info").innerHTML = `<div class="lqrow up"><span>${esc(t("lq_above"))}</span><b>${topUp ? fmt(topUp) + " · " + pc(topUp) : "—"}</b></div>
+    <div class="lqrow dn"><span>${esc(t("lq_below"))}</span><b>${topDn ? fmt(topDn) + " · " + pc(topDn) : "—"}</b></div>`;
+  const box = el.parentElement, dpr = Math.min(2, window.devicePixelRatio || 1);
+  const W = box.clientWidth || 340, H = Math.round(Math.min(560, Math.max(380, W * 1.15)));
+  el.width = W * dpr; el.height = H * dpr; el.style.height = H + "px";
+  const g = el.getContext("2d"), AX = 64, CW = W - AX, Y = (p) => 10 + ((hi - p) * (H - 34)) / (hi - lo);
+  const lev = [100, 50, 25];
+  const mono = "ui-monospace, SFMono-Regular, Menlo, monospace";
+  const t0 = performance.now();
+  function frame(now) {
+    const k = Math.min(1, (now - t0) / 900), e = 1 - Math.pow(1 - k, 3);
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const bg = g.createLinearGradient(0, 0, 0, H); bg.addColorStop(0, "#070b1d"); bg.addColorStop(1, "#120a2a");
+    g.fillStyle = bg; g.fillRect(0, 0, W, H);
+    g.strokeStyle = "rgba(120,110,255,0.09)"; g.lineWidth = 1;     // grid
+    for (let i = 1; i < 8; i++) { const y = (i * H) / 8; g.beginPath(); g.moveTo(0, y); g.lineTo(CW, y); g.stroke(); }
+    for (let i = 1; i < 6; i++) { const x = (i * CW) / 6; g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H - 24); g.stroke(); }
+    // heat bars from the right edge: shorts' liquidations above (red), longs' below (green)
+    g.globalCompositeOperation = "lighter";
+    const bh = Math.max(2, ((H - 34) / NB) * 0.85);
+    for (let b = 0; b < NB; b++) {
+      const p = lo + (b + 0.5) * heat.bw, y = Y(p);
+      for (const [arr, col] of [[heat.up, "255,60,110"], [heat.dn, "60,255,150"]]) {
+        const v = arr[b] / mx; if (v < 0.02) continue;
+        const len = CW * 0.55 * v * e;
+        const gr = g.createLinearGradient(CW - len, 0, CW, 0);
+        gr.addColorStop(0, `rgba(${col},0)`); gr.addColorStop(1, `rgba(${col},${0.25 + 0.6 * v})`);
+        g.fillStyle = gr; g.fillRect(CW - len, y - bh / 2, len, bh);
+      }
+    }
+    g.globalCompositeOperation = "source-over";
+    // candles
+    const n = rows.length, cw = CW * 0.62 / n;
+    rows.forEach((r, i) => {
+      const x = (i + 0.5) * cw, upc = r.c >= r.o, col = upc ? "#3dffa0" : "#ff4d7d";
+      g.strokeStyle = col; g.fillStyle = col; g.lineWidth = 1;
+      g.beginPath(); g.moveTo(x, Y(r.h)); g.lineTo(x, Y(r.l)); g.stroke();
+      const y1 = Y(Math.max(r.o, r.c)), y2 = Y(Math.min(r.o, r.c));
+      g.fillRect(x - Math.max(0.6, cw * 0.32), y1, Math.max(1.2, cw * 0.64), Math.max(1, y2 - y1));
+    });
+    // leverage lines from the current price, with neon chips
+    g.font = `800 11px ${mono}`;
+    for (const L of lev) for (const s of [1, -1]) {
+      const p = last * (1 + s * (1 / L - 0.004)), y = Y(p), col = s > 0 ? "#ff4d7d" : "#3dffa0";
+      g.setLineDash(L === 100 ? [] : [5, 4]); g.strokeStyle = col; g.globalAlpha = 0.75; g.lineWidth = L === 100 ? 1.6 : 1;
+      g.shadowColor = col; g.shadowBlur = 8; g.beginPath(); g.moveTo(0, y); g.lineTo(CW, y); g.stroke();
+      g.setLineDash([]); g.globalAlpha = 1; g.shadowBlur = 0;
+      const tx = "x" + L; g.fillStyle = col; g.fillRect(CW - 36, y - 8, 34, 16); g.fillStyle = "#06101a"; g.fillText(tx, CW - 33, y + 4);
+      g.fillStyle = col; g.fillText(fmtNum(p), CW + 4, y + 4);
+    }
+    // current price
+    const yp = Y(last);
+    g.setLineDash([3, 3]); g.strokeStyle = "rgba(255,255,255,0.8)"; g.beginPath(); g.moveTo(0, yp); g.lineTo(CW, yp); g.stroke(); g.setLineDash([]);
+    g.fillStyle = "#fff"; g.fillRect(CW, yp - 9, AX, 18); g.fillStyle = "#070b1d"; g.font = `900 11px ${mono}`; g.fillText(fmtNum(last), CW + 4, yp + 4);
+    // strongest clusters
+    g.font = `800 11px ${mono}`;
+    for (const [p, col, tx] of [[topUp, "#ff4d7d", t("lq_mag_up")], [topDn, "#3dffa0", t("lq_mag_dn")]]) {
+      if (!p) continue;
+      const y = Y(p); g.fillStyle = col; g.shadowColor = col; g.shadowBlur = 12;
+      g.beginPath(); g.arc(CW - 4, y, 4 + Math.sin(now / 250) * 1.2, 0, Math.PI * 2); g.fill(); g.shadowBlur = 0;
+      g.fillText(tx, Math.max(4, CW * 0.38), y - 6);
+    }
+    g.fillStyle = "rgba(200,210,255,0.55)"; g.font = `600 10px ${mono}`;
+    const dl = (ms) => { const d = new Date(ms); return String(d.getDate()).padStart(2, "0") + "." + String(d.getMonth() + 1).padStart(2, "0") + " " + String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); };
+    g.fillText(dl(rows[0].t), 4, H - 8); g.fillText(dl(rows[n - 1].t), Math.max(4, n * cw - 70), H - 8);
+  }
+  const step = (now) => { if (!el.isConnected || S.tab !== "liq" || S.lqKey !== key || document.hidden) return; frame(now); LQ.raf = requestAnimationFrame(step); };
+  frame(performance.now());
+  LQ.raf = requestAnimationFrame(step);
+}
+
 const hexRgb = (h) => [1, 3, 5].map((k) => parseInt(h.slice(k, k + 2), 16)).join(",");
 
 function destroyCharts() {
@@ -2248,6 +2399,7 @@ function show(tab) {
   if (tab !== "signal") wsKline(null);
   if (tab !== "overview") closeBubbles();
   if (tab === "waves" && S.tab !== "waves") track("waves");
+  if (tab === "liq" && S.tab !== "liq") { track("liq"); S.lqKey = null; }
   S.tab = tab;
   document.querySelectorAll(".tab").forEach((el) => { el.hidden = el.id !== "tab-" + tab; });
   document.querySelectorAll(".tabbar button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
@@ -2263,6 +2415,7 @@ function render() {
   if (S.tab === "signal") renderSignal();
   if (S.tab === "positions") renderPositions();
   if (S.tab === "waves") renderWaves();
+  if (S.tab === "liq") renderLiq();
   if (S.tab === "overview") renderOverview();
   fitAll();
 }
@@ -2293,7 +2446,7 @@ function hashTab() {
   }
   if (tab === "challenge") tab = "overview";
   if (tab === "waves" && coin && S.bySym[coin]) S.wCoin = coin;
-  return ["signals", "market", "signal", "positions", "waves", "overview"].includes(tab) ? tab : S.tab === "signal" ? S.prevTab : S.tab;
+  return ["signals", "market", "signal", "positions", "waves", "liq", "overview"].includes(tab) ? tab : S.tab === "signal" ? S.prevTab : S.tab;
 }
 window.addEventListener("hashchange", () => { if (S.data) show(hashTab()); });
 
@@ -2345,6 +2498,17 @@ setInterval(() => {                                   // the "closes in N h" cou
   if (S.tab === "signals") { renderSignals(); fitAll(); }
   if (S.tab === "signal" && S.setupView) renderSetupBanner(S.coin);
 }, 60000);
+document.addEventListener("click", (e) => {               // liquidation map: window buttons
+  const b = e.target.closest("button[data-lqw]");
+  if (!b) return;
+  S.lqWin = b.dataset.lqw;
+  renderLiq();
+});
+document.addEventListener("change", (e) => {
+  if (e.target.id !== "lq-coin") return;
+  S.lqCoin = e.target.value;
+  renderLiq();
+});
 document.addEventListener("click", (e) => {               // equity curve: switch all / breakout / wave
   const b = e.target.closest("button[data-cv]");
   if (!b) return;
