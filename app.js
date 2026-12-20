@@ -1248,23 +1248,155 @@ const sgOpen = (x) => x.status === "open" || x.status === "pending";      // pen
 const sgMatch = (f, x) => f === "all" || (f === "open" ? sgOpen(x) : f === "closed" ? !sgOpen(x) :
   f === "long" || f === "short" ? x.side === f : x.tf === f);
 
-/** Equity curve card (setups.curve from paper.py): cumulative R per day for all / breakout / wave. */
+/** Equity curve card (setups.curve from paper.py): cumulative R per day for all / breakout / wave,
+ *  drawn as 3D neon ribbons over a glowing grid (canvas, see curve3D). */
 function curveCard(cv) {
   if (!cv || !cv.days || cv.days.length < 2) return "";
-  const W = 340, H = 150, P = 8, d = cv.days, keys = [["all", "var(--text)"], ["breakout", "var(--red)"], ["wave", "var(--green)"]];
-  const vals = d.flatMap((x) => keys.map(([k]) => x[k])).concat([0]);
-  const lo = Math.min(...vals), hi = Math.max(...vals), sp = hi - lo || 1;
-  const X = (i) => P + (i * (W - 2 * P)) / (d.length - 1), Y = (v) => P + ((hi - v) * (H - 2 * P)) / sp;
-  const path = (k) => d.map((x, i) => `${i ? "L" : "M"}${X(i).toFixed(1)},${Y(x[k]).toFixed(1)}`).join("");
-  const lines = keys.map(([k, c]) => `<path d="${path(k)}" fill="none" stroke="${c}" stroke-width="${k === "all" ? 2.5 : 1.6}"/>`).join("");
-  const last = d[d.length - 1], lab = (k) => (k === "all" ? t("cv_all") : t("sg_" + k));
-  const legend = keys.map(([k, c]) => `<span style="color:${c}">● ${esc(lab(k))} ${N(sgn(last[k], 1) + "R")}</span>`).join(" &nbsp; ");
+  const keys = [["all", "#22e8ff"], ["breakout", "#ff3df2"], ["wave", "#7dff4f"]];
+  const last = cv.days[cv.days.length - 1], lab = (k) => (k === "all" ? t("cv_all") : t("sg_" + k));
+  const legend = keys.map(([k, c]) => `<button type="button" class="cvk${(S.cvKey || "all") === k ? " on" : ""}" data-cv="${k}" style="--c:${c}"><i></i>${esc(lab(k))} ${N(sgn(last[k], 1) + "R")}</button>`).join("");
   const per = cv.usd_per_1m == null ? "—" : (cv.usd_per_1m >= 0 ? "+" : "−") + "$" + Math.abs(cv.usd_per_1m).toFixed(0);
   return `<div class="card cvcard"><div class="pk">${esc(t("cv_title"))}</div>
-    <svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="${esc(t("cv_title"))}">
-      <line x1="${P}" x2="${W - P}" y1="${Y(0).toFixed(1)}" y2="${Y(0).toFixed(1)}" stroke="var(--line-2)" stroke-dasharray="4 4"/>${lines}</svg>
-    <div class="cvleg">${legend}</div>
+    <div class="cv3d"><canvas id="cv3d" role="img" aria-label="${esc(t("cv_title"))}"></canvas></div>
+    <div class="cvleg cvkeys">${legend}</div>
     <div class="cvleg">${esc(t("cv_dd"))}: ${N(sgn(cv.max_dd_r, 1) + "R")} &nbsp; ${esc(t("cv_1m"))}: ${N(per)}</div></div>`;
+}
+
+const CV3 = { raf: 0, key: "", t0: 0, drag: 0 };
+/** 3D neon equity curve: three extruded ribbons (wave at the back, breakout, all in front) over a synthwave grid;
+ *  draws in once per data update, then sways slowly; drag sideways to turn it. Stops when hidden or off screen. */
+function curve3D(cv) {
+  cancelAnimationFrame(CV3.raf);
+  const el = $("cv3d");
+  if (!el || !cv || !cv.days || cv.days.length < 2) return;
+  const d = cv.days, n = d.length;
+  const COL = { all: "#22e8ff", breakout: "#ff3df2", wave: "#7dff4f" }, sk = COL[S.cvKey] ? S.cvKey : "all", c = COL[sk];
+  const vals = d.map((x) => x[sk]).concat([0]);
+  const lo = Math.min(...vals), hi = Math.max(...vals), sp = hi - lo || 1, mid = (hi + lo) / 2;
+  const key = sk + ":" + d.length + ":" + d[n - 1].d + ":" + d[n - 1][sk];
+  if (CV3.key !== key) { CV3.key = key; CV3.t0 = performance.now(); }
+  const box = el.parentElement, dpr = Math.min(2, window.devicePixelRatio || 1);
+  const W = box.clientWidth || 320, H = Math.round(Math.min(300, Math.max(210, W * 0.66)));
+  el.width = W * dpr; el.height = H * dpr; el.style.height = H + "px";
+  const g = el.getContext("2d");
+  const X = (i) => -1.3 + (2.6 * i) / (n - 1), Yv = (v) => ((v - mid) / sp) * 1.25;
+  const y0 = Yv(0), floor = Yv(lo) - 0.15, ZF = 0.18, ZB = -0.18, GREEN = "#39ff88", RED = "#ff2d6f";
+  let yaw = 0, pitch = 0.42;
+  const P = (x, y, z) => {                                    // world -> screen (rotate yaw, pitch, perspective)
+    const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), spp = Math.sin(pitch);
+    const x1 = x * cy + z * sy, z1 = -x * sy + z * cy;
+    const y1 = y * cp - z1 * spp, z2 = y * spp + z1 * cp + 4.2;
+    const f = (W * 1.32) / z2;
+    return [W / 2 + x1 * f, H * 0.5 - y1 * f + 6, z2];
+  };
+  const rgba = (h, a) => `rgba(${hexRgb(h)},${a})`;
+  let down = null;
+  el.onpointerdown = (e) => { down = [e.clientX, CV3.drag]; el.setPointerCapture(e.pointerId); };
+  el.onpointermove = (e) => { if (down) CV3.drag = Math.max(-0.9, Math.min(0.9, down[1] + (e.clientX - down[0]) / 180)); };
+  el.onpointerup = el.onpointercancel = () => { down = null; };
+  let vis = true;
+  if (window.IntersectionObserver) new IntersectionObserver((es) => { vis = es[0].isIntersecting; if (vis) loop(); }).observe(el);
+
+  function frame(now) {
+    const age = (now - CV3.t0) / 1000, prog = Math.min(1, age / 1.6), ease = 1 - Math.pow(1 - prog, 3);
+    yaw = Math.sin(now / 4200) * 0.28 + CV3.drag - 0.12; pitch = 0.4 + Math.sin(now / 5300) * 0.05;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const bg = g.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, "#070b1d"); bg.addColorStop(0.6, "#0d0a26"); bg.addColorStop(1, "#1a0830");
+    g.fillStyle = bg; g.fillRect(0, 0, W, H);
+    g.globalCompositeOperation = "lighter";
+    // floor grid (synthwave), scrolling slowly toward the viewer
+    const off = (now / 2600) % 0.25;
+    g.lineWidth = 1;
+    for (let k = 0; k <= 12; k++) {
+      const z = -1.4 + k * 0.25 + off; if (z > 1.6) continue;
+      const a = P(-1.6, floor, z), b = P(1.6, floor, z), fade = 0.05 + 0.16 * (k / 12);
+      g.strokeStyle = `rgba(180,80,255,${fade})`; g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke();
+    }
+    for (let k = 0; k <= 16; k++) {
+      const x = -1.6 + k * 0.2, a = P(x, floor, -1.4), b = P(x, floor, 1.6);
+      g.strokeStyle = "rgba(120,90,255,0.13)"; g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke();
+    }
+    let a, b;
+    const m = Math.max(1, ease * (n - 1)), mi = Math.floor(m), fr = m - mi;
+    const p = [];                                              // drawn-in part (fractional last point)
+    for (let i = 0; i <= mi && i < n; i++) p.push([X(i), Yv(d[i][sk])]);
+    if (fr > 0 && mi + 1 < n) p.push([X(mi) + (X(mi + 1) - X(mi)) * fr, Yv(d[mi][sk] + (d[mi + 1][sk] - d[mi][sk]) * fr)]);
+    // zero plane: a thin glowing glass sheet through the whole depth
+    const zq = [P(-1.38, y0, -0.9), P(1.38, y0, -0.9), P(1.38, y0, 0.9), P(-1.38, y0, 0.9)];
+    g.fillStyle = "rgba(150,120,255,0.07)"; g.beginPath(); zq.forEach((q, i) => (i ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1]))); g.closePath(); g.fill();
+    g.strokeStyle = "rgba(200,180,255,0.35)"; g.lineWidth = 1; g.stroke();
+    // walls from zero to the curve, split at zero: green above, red below; back wall first, then front
+    const seg = (z, alpha) => {
+      for (let i = 0; i + 1 < p.length; i++) {
+        let [x1, v1] = p[i], [x2, v2] = p[i + 1];
+        const parts = (v1 - y0) * (v2 - y0) < 0 ? (() => { const xc = x1 + ((y0 - v1) / (v2 - v1)) * (x2 - x1); return [[x1, v1, xc, y0], [xc, y0, x2, v2]]; })() : [[x1, v1, x2, v2]];
+        for (const [ax, ay, bx, by] of parts) {
+          const up = ay + by > 2 * y0, q = [P(ax, ay, z), P(bx, by, z), P(bx, y0, z), P(ax, y0, z)];
+          g.fillStyle = rgba(up ? GREEN : RED, alpha); g.beginPath(); q.forEach((r, j) => (j ? g.lineTo(r[0], r[1]) : g.moveTo(r[0], r[1]))); g.closePath(); g.fill();
+        }
+      }
+    };
+    seg(ZB, 0.1);
+    // day pillars: thin neon drops from the floor
+    for (let i = 0; i < p.length; i += 1) {
+      const a1 = P(p[i][0], floor, 0), b1 = P(p[i][0], p[i][1], 0);
+      g.strokeStyle = rgba(c, 0.08); g.beginPath(); g.moveTo(a1[0], a1[1]); g.lineTo(b1[0], b1[1]); g.stroke();
+    }
+    // ribbon top surface between back and front edge
+    const back = p.map(([x, y]) => P(x, y, ZB)), front = p.map(([x, y]) => P(x, y, ZF));
+    g.fillStyle = rgba(c, 0.22); g.beginPath();
+    back.forEach((q, i) => (i ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1])));
+    for (let i = front.length - 1; i >= 0; i--) g.lineTo(front[i][0], front[i][1]);
+    g.closePath(); g.fill();
+    g.shadowColor = c; g.shadowBlur = 6; g.strokeStyle = rgba(c, 0.5); g.lineWidth = 1.2;
+    g.beginPath(); back.forEach((q, i) => (i ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1]))); g.stroke();
+    seg(ZF, 0.2);
+    // neon front edge: wide glow, colour, white core
+    for (const [lw, st, blur] of [[9, rgba(c, 0.22), 22], [3.2, rgba(c, 0.95), 10], [1.2, "rgba(255,255,255,0.95)", 0]]) {
+      g.shadowColor = c; g.shadowBlur = blur; g.lineWidth = lw; g.strokeStyle = st; g.lineJoin = "round";
+      g.beginPath(); front.forEach((q, i) => (i ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1]))); g.stroke();
+    }
+    g.shadowBlur = 0;
+    const dot = (q, col, r) => { g.shadowColor = col; g.shadowBlur = 16; g.fillStyle = "#fff"; g.beginPath(); g.arc(q[0], q[1], r, 0, Math.PI * 2); g.fill(); g.shadowBlur = 0; };
+    const h = front[front.length - 1];
+    dot(h, c, 3.5 + Math.sin(now / 260) * 1.3);
+    g.globalCompositeOperation = "source-over";
+    if (prog === 1) {                                          // last value, best and worst day
+      const lbl = (i, txt, col, dy) => {
+        const q = P(X(i), Yv(d[i][sk]), ZF);
+        g.font = "800 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+        const w = g.measureText(txt).width, x = Math.max(4, Math.min(W - w - 4, q[0] - w / 2));
+        g.fillStyle = col; g.shadowColor = col; g.shadowBlur = 10; g.fillText(txt, x, Math.max(14, Math.min(H - 22, q[1] + dy))); g.shadowBlur = 0;
+      };
+      const r = (v) => (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(1) + "R";
+      let iMax = 0, iMin = 0; d.forEach((x, i) => { if (x[sk] > d[iMax][sk]) iMax = i; if (x[sk] < d[iMin][sk]) iMin = i; });
+      if (iMax !== n - 1) lbl(iMax, "max " + r(d[iMax][sk]), GREEN, -12);
+      if (iMin !== n - 1) lbl(iMin, "min " + r(d[iMin][sk]), RED, 20);
+      g.font = "900 15px ui-monospace, SFMono-Regular, Menlo, monospace";
+      const s2 = r(d[n - 1][sk]), w2 = g.measureText(s2).width;
+      g.fillStyle = "#fff"; g.shadowColor = c; g.shadowBlur = 14;
+      g.fillText(s2, Math.min(W - w2 - 6, h[0] - w2 / 2), Math.max(16, h[1] - 12)); g.shadowBlur = 0;
+    }
+    g.globalCompositeOperation = "source-over";
+    // first and last day under the front ribbon
+    g.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace"; g.fillStyle = "rgba(200,210,255,0.6)";
+    const dl = (s) => s.slice(8, 10) + "." + s.slice(5, 7);
+    a = P(X(0), floor, 0.6); b = P(X(n - 1), floor, 0.6);
+    g.fillText(dl(d[0].d), a[0] - 4, Math.min(H - 4, a[1] + 14));
+    g.fillText(dl(d[n - 1].d), Math.min(W - 34, b[0] - 20), Math.min(H - 4, b[1] + 14));
+  }
+  function loop() {
+    cancelAnimationFrame(CV3.raf);
+    const step = (now) => {
+      if (!el.isConnected) return;
+      frame(now);
+      if (vis && !document.hidden) CV3.raf = requestAnimationFrame(step);
+    };
+    CV3.raf = requestAnimationFrame(step);
+  }
+  frame(performance.now());
+  loop();
 }
 
 function renderSignals() {
@@ -1313,6 +1445,7 @@ function renderSignals() {
     html = `<div class="mfline ${m === "bear" ? "bear" : m === "bull" ? "bull" : ""}">${esc(t(m === "bear" || m === "bull" || m === "side" ? "mf_" + m : "mf_none"))}</div>` + html;
   }
   $("sg-list").innerHTML = `<p class="testmode">${esc(t("test_mode"))}</p>` + curveCard(su.curve) + html;
+  curve3D(su.curve);
 }
 
 const activeSetup = (sym) => (S.setupView && S.setupView.symbol === sym ? setupById(S.setupView.id) || S.setupView : null);
@@ -2212,6 +2345,13 @@ setInterval(() => {                                   // the "closes in N h" cou
   if (S.tab === "signals") { renderSignals(); fitAll(); }
   if (S.tab === "signal" && S.setupView) renderSetupBanner(S.coin);
 }, 60000);
+document.addEventListener("click", (e) => {               // equity curve: switch all / breakout / wave
+  const b = e.target.closest("button[data-cv]");
+  if (!b) return;
+  S.cvKey = b.dataset.cv;
+  document.querySelectorAll("button[data-cv]").forEach((x) => x.classList.toggle("on", x === b));
+  curve3D(SU().curve);
+});
 $("sg-filters").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-f]");
   if (!b || b.dataset.f === S.sgFilter) return;
